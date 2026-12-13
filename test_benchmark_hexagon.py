@@ -31,6 +31,13 @@ class BenchmarkTests(unittest.TestCase):
 
         return httpx.Client(base_url="http://test", transport=httpx.MockTransport(handle))
 
+    def test_moon_beam_sampling_is_model_specific(self):
+        self.assertEqual(bench.sampling(self.model), {"temperature": 0})
+        second = bench.sampling("tablinum/Moon-Beam-2-8B-A1B-GGUF:IQ4_XS")
+        self.assertEqual((second["temperature"], second["top_p"], second["top_k"]), (1, .95, 20))
+        third = bench.sampling("tablinum/Moon-Beam-3-35B-A3B-GGUF:IQ1_S")
+        self.assertEqual((third["temperature"], third["top_p"], third["min_p"]), (.7, .8, 0))
+
     def test_native_decode_rate_only(self):
         timings = {"predicted_n": 32, "predicted_per_second": 12.5}
         with self.client(timings) as client:

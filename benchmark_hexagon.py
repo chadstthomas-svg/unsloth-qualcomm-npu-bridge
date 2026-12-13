@@ -34,6 +34,17 @@ def inventory_prompt(index: int) -> str:
     )
 
 
+def sampling(model: str) -> dict:
+    # Moon-Beam 2 can loop on greedy decoding. Keep Studio's user settings separate.
+    name = model.lower()
+    if name.startswith("tablinum/moon-beam-2-"):
+        return {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 42}
+    if name.startswith("tablinum/moon-beam-3-"):
+        return {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+                "presence_penalty": 1.5, "seed": 42}
+    return {"temperature": 0}
+
+
 def sample(client: httpx.Client, model: str, index: int, inventory: bool = False) -> dict:
     prompt = inventory_prompt(index) if inventory else (
         f"{index:04d} Summarize the following in detail. "
@@ -53,7 +64,7 @@ def sample(client: httpx.Client, model: str, index: int, inventory: bool = False
             "messages": [{"role": "user", "content": prompt}],
             "stream": True,
             "think": False,
-            "temperature": 0,
+            **sampling(model),
             "max_tokens": 64,
             "cache_prompt": False,
         },

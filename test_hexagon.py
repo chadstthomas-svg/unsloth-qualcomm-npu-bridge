@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import convert_to_hexagon as converter
 import geniex_exports as exports
 import geniex_host as host
 import hexagon_server as direct
@@ -171,6 +172,85 @@ class HexagonTests(unittest.TestCase):
 
     def test_catalog_handles_cli_noise(self):
         self.assertEqual(host._json_rows('[INFO] list\n[{"name":"a"}]\nwarning'), [{"name": "a"}])
+
+    def test_moon_beam_presets_and_placement(self):
+        with patch.object(host, "find_geniex_binary", return_value=Path(sys.executable)):
+            cli = host.GenieX(Path("."))
+        presets = [r for r in cli.curated_presets() if r["checkpoint"].startswith("tablinum/Moon-Beam-")]
+        self.assertEqual(len({r["hf_repo"] for r in presets}), 6)
+        self.assertEqual(len({host.safe_model_id(r["checkpoint"]) for r in presets}), 6)
+        for row in presets:
+            filename = Path(row["text_gguf"])
+            self.assertTrue(exports.is_text_gguf(filename))
+            self.assertEqual(exports.detect_quant_from_gguf(filename), row["checkpoint"].split(":")[1])
+            self.assertEqual(round(row["weight_bytes"] / 1e9, 2), row["size_gb"])
+        [third] = [p for p in presets if "Moon-Beam-3-" in p["checkpoint"]]
+        self.assertEqual(third["n_layers"], 40)
+        plan = host.plan_model_execution(dict(third, size=third["size_gb"]),
+                                         {"total_ram_gb": 16, "avail_ram_gb": 8})
+        self.assertEqual((plan["tier"], plan["ctx"]), ("hybrid_npu_ssd", 4096))
+
+    def test_qwen4_guard_follows_runtime_not_folder_name(self):
+        row = {"checkpoint": "tablinum/Moon-Beam-3-35B-A3B-GGUF:IQ1_S"}
+        with tempfile.TemporaryDirectory() as root, patch.object(host, "find_geniex_binary", return_value=Path(sys.executable)):
+            cli = host.GenieX(Path(root))
+            with patch.dict(os.environ, UNSLOTH_HEXAGON_SERVER=str(Path(root) / "llama-server.exe")):
+                library = Path(root) / "llama.dll"
+                library.write_bytes(b"qwen4exp\x00qwen35\x00")
+                self.assertIn("Qwen4", cli.runtime_error(row))
+                library.write_bytes(b"qwen4exp\x00qwen35\x00qwen4\x00")
+                self.assertIsNone(cli.runtime_error(row))
+
+    def test_exact_weight_pull_and_manifest(self):
+        row = next(r for r in json.loads(Path(host._MODELS_JSON).read_text())["models"]
+                   if "Moon-Beam-2-8B-A1B-GGUF" in r["checkpoint"])
+        with tempfile.TemporaryDirectory() as root, patch("huggingface_hub.hf_hub_download") as download:
+            cache = Path(root)
+            repo = row["checkpoint"].split(":")[0]
+            dest = cache / "models" / repo
+            dest.mkdir(parents=True)
+            source = dest / row["text_gguf"]
+            source.write_bytes(b"GGUF")
+            download.return_value = source
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                exports.pull_text_gguf(cache, row, lambda _: None)
+            self.assertFalse((dest / "geniex.json").exists())
+            exports.pull_text_gguf(cache, dict(row, weight_bytes=4), lambda _: None)
+            kwargs = download.call_args.kwargs
+            self.assertEqual((kwargs["repo_id"], kwargs["filename"], kwargs["revision"]),
+                             (repo, "Moon-Beam-2-8B-A1B-IQ4_XS.gguf", row["revision"]))
+            self.assertEqual(kwargs["local_dir"], dest)
+            files = json.loads((dest / "geniex.json").read_text())["ModelFile"]
+            self.assertEqual(files["IQ4_XS"]["Name"], source.name)
+
+    def test_pull_checks_cache_volume_even_with_preallocation(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, GENIEX_DATADIR=root), \
+                patch.object(host, "find_geniex_binary", return_value=Path(sys.executable)), \
+                patch.object(host.shutil, "disk_usage") as usage:
+            cli = host.GenieX(Path("."))
+            row = {"checkpoint": "org/test:IQ1_S", "text_gguf": "test.gguf", "weight_bytes": 100}
+            usage.return_value.free = 60
+            with self.assertRaisesRegex(ValueError, "test.gguf"):
+                cli.check_pull_space(row)
+            usage.assert_called_with(Path(root))
+            folder = Path(root) / "models" / "org" / "test"
+            folder.mkdir(parents=True)
+            (folder / "test.gguf").write_bytes(b"a" * 100)
+            with self.assertRaisesRegex(ValueError, "test.gguf"):
+                cli.check_pull_space(row)
+            usage.return_value.free = 100
+            cli.check_pull_space(row)
+            usage.assert_called_with(folder)
+
+    def test_moon_beam_imports_skip_loop_and_companions_before_download(self):
+        with patch.object(converter, "download_hf_file") as download, patch("sys.stderr"):
+            for name in ("Moon-Beam-2-8B-A1B-Q4_K_M-LOOP.gguf", "Moon-Beam-2-8B-A1B-Q4_K_M-LOOP-copy.gguf", "Moon-Beam-8B-A1B-MTP-Q4_K_M.gguf",
+                         "Moon-Beam-3-35B-A3B-Q8_0-00001-of-00002.gguf", "mmproj-F16.gguf"):
+                with self.assertRaises(SystemExit):
+                    converter.main(["--hf-repo", "tablinum/example", "--hf-file", name])
+            download.assert_not_called()
+        self.assertTrue(exports.can_register_quant(Path("Moon-Beam-3-35B-A3B-LB-IQ1_S.gguf"), "IQ1_S"))
+        self.assertFalse(exports.can_register_quant(Path("other-IQ1_S.gguf"), "IQ1_S"))
 
     def test_matching_names_in_different_directories_keep_distinct_ids(self):
         with tempfile.TemporaryDirectory() as root:

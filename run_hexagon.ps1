@@ -14,6 +14,10 @@ param(
     [switch]$DirectOnly
 )
 $ErrorActionPreference = "Stop"
+$moonBeamServer = "$env:LOCALAPPDATA\Unsloth\Hexagon\93cf736-mb3\build\bin\llama-server.exe"
+if (-not $PSBoundParameters.ContainsKey("Server") -and (Test-Path -LiteralPath $moonBeamServer -PathType Leaf)) {
+    $Server = $moonBeamServer
+}
 $studioHome = $env:UNSLOTH_STUDIO_HOME
 if (-not $studioHome) { $studioHome = $env:STUDIO_HOME }
 if (-not $studioHome -and $env:UNSLOTH_HOME) { $studioHome = Join-Path $env:UNSLOTH_HOME "studio" }

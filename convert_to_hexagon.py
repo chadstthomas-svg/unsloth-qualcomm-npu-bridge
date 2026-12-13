@@ -28,26 +28,14 @@ from typing import Any, Optional
 
 import httpx
 
-HEXAGON_NATIVE_QUANTS = (
-    "Q4_0",
-    "Q4_1",
-    "Q8_0",
-    "Q4_K_M",
-    "Q4_K_S",
-    "Q5_K_M",
-    "Q5_K_S",
-    "Q6_K",
-    "Q3_K_M",
-    "Q3_K_S",
-    "Q2_K",
-    "IQ4_NL",
-    "MXFP4",
+from geniex_exports import (
+    can_register_quant,
+    detect_quant_from_gguf,
+    is_text_gguf,
+    valid_text_export,
 )
+
 _NO_REQUANTIZE_SOURCES = frozenset({"F32", "F16", "BF16"})
-_QUANT_TAG_RE = re.compile(
-    r"(?:^|[-_.])(BF16|F16|F32|Q8_0|Q6_K|Q5_K_[SML]|Q4_K_[SML]|Q4_1|Q4_0|Q3_K_[SML]|Q2_K_S|Q2_K|IQ4_XS|IQ4_NL|IQ3_XXS|IQ3_XS|IQ3_[SM]|IQ2_XXS|IQ2_XS|IQ2_[SM]|IQ1_XXS|IQ1_XS|IQ1_[SM]|MXFP4)(?:[-_.]|$)",
-    re.IGNORECASE,
-)
 
 
 def resolve_geniex_cache(override: Optional[Path] = None) -> Path:
@@ -85,29 +73,6 @@ def find_llama_quantize() -> Optional[Path]:
     for c in candidates:
         if c.is_file():
             return c
-    return None
-
-
-def detect_quant_from_filename(path: Path) -> Optional[str]:
-    tags = _QUANT_TAG_RE.findall(path.stem)
-    return tags[-1].upper() if tags else None
-
-
-def detect_quant_from_gguf(path: Path) -> Optional[str]:
-    tag = detect_quant_from_filename(path)
-    if tag:
-        return tag
-    try:
-        import gguf  # type: ignore
-
-        reader = gguf.GGUFReader(str(path))
-        field = reader.get_field("general.file_type")
-        if field is not None:
-            ftype = int(field.parts[field.data[0]])
-            name = gguf.LlamaFileType(ftype).name
-            return name.replace("MOSTLY_", "").upper()
-    except Exception:
-        pass
     return None
 
 
@@ -371,15 +336,12 @@ def scan_studio_exports(
         if rel_depth >= 4:
             dirs[:] = []
         for fname in sorted(files):
-            if not fname.lower().endswith(".gguf"):
-                continue
-            low = fname.lower()
-            if low.startswith(".") or "mmproj" in low or low.endswith(".part"):
-                continue
             src = Path(root) / fname
+            if not valid_text_export(src):
+                continue
             quant = detect_quant_from_gguf(src)
             repo_name = derive_repo_name(src, None)
-            if quant in HEXAGON_NATIVE_QUANTS:
+            if quant and can_register_quant(src, quant):
                 register_in_geniex(src, repo_name, quant, geniex_cache)
                 count += 1
             elif auto_quantize:
@@ -450,6 +412,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.hf_repo:
         if not args.hf_file:
             parser.error("--hf-file is required when --hf-repo is specified.")
+        if not is_text_gguf(Path(args.hf_file)):
+            parser.error("Choose one complete text GGUF. Moon-Beam 2 needs the single-pass file without -LOOP.")
         repo_name = repo_name or args.hf_repo
         parts = [p for p in repo_name.split("/") if p]
         if len(parts) == 1:
@@ -466,6 +430,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if mtp_gguf is not None and not mtp_gguf.is_file():
         raise FileNotFoundError(f"MTP draft GGUF not found: {mtp_gguf}")
 
+    if not valid_text_export(src_gguf):
+        parser.error("Choose one complete single-pass text GGUF. Moon-Beam validation requires the gguf package.")
     repo_name = derive_repo_name(src_gguf, repo_name)
     src_quant = detect_quant_from_gguf(src_gguf)
     target_quant = args.quant.upper()
@@ -474,7 +440,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         register_in_geniex(src_gguf, repo_name, src_quant or target_quant, geniex_cache, mtp_path=mtp_gguf)
         return 0
 
-    if args.also_register_source and src_quant in HEXAGON_NATIVE_QUANTS:
+    if args.also_register_source and src_quant and can_register_quant(src_gguf, src_quant):
         register_in_geniex(src_gguf, repo_name, src_quant, geniex_cache, mtp_path=mtp_gguf)
 
     parts = [p for p in repo_name.split("/") if p]

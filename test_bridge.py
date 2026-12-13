@@ -113,11 +113,10 @@ def main() -> int:
             print(f"Resolved 'Qwen3-0.6B-NPU' -> {resolved_path}")
             assert resolved_path == target_model.model_path
 
-        moonbeam = next((m for m in downloaded if "Moon-Beam-8B-A1B-NPU-Q4_0" in m.id), None)
-        if moonbeam is not None:
-            mb_resolved = npu.model_path_for_name("tablinum/Moon-Beam-8B-A1B-NPU", start_runtime=False)
-            print(f"Resolved 'tablinum/Moon-Beam-8B-A1B-NPU' -> {mb_resolved}")
-            assert mb_resolved == moonbeam.model_path
+        for model in downloaded:
+            if model.checkpoint.lower().startswith("tablinum/moon-beam-"):
+                repo = model.checkpoint.split(":", 1)[0]
+                assert npu.model_path_for_name(repo, start_runtime=False) == model.model_path
 
         print(f"\n=== 6. LemonadeNpuBackend.load({target_model.id!r}) ===")
         loaded = npu.load(target_model.id, context_length=4096)
@@ -236,7 +235,7 @@ def main() -> int:
         print(f"  RAM={int(ram_gb):3d}GB -> " + " | ".join(summaries))
 
     print("\n=== 10. Memory Clamp, Catalog Cache & Crash Auto-Respawn Regression ===")
-    moonbeam_row = {"name": "Moon-Beam-8B-NPU", "size": 4.71, "n_layers": 32, "mtp_path": None}
+    moonbeam_row = {"name": "Moon-Beam-8B-NPU", "size": 4.71, "n_layers": 24, "mtp_path": None}
     for avail_gb, expected_ctx in ((5.8, 4096), (8.0, 8192), (11.0, 16384)):
         p_tight = geniex_host.plan_model_execution(
             moonbeam_row,

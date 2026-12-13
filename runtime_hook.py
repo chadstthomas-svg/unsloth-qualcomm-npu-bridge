@@ -304,6 +304,8 @@ def _patch_npu_backend_module(mod: Any) -> None:
             if not isinstance(name, str):
                 return False
             text = name.strip()
+            if text.lower().startswith(("tablinum/moon-beam-", "moon-beam-")) and ":" not in text:
+                return "/" not in text.lower().removeprefix("tablinum/")
             if text.lower().startswith(_REPO_OWNER):
                 rest = text[len(_REPO_OWNER) :]
                 return bool(rest) and "/" not in rest and ":" not in rest

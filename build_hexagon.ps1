@@ -2,7 +2,7 @@
 # Build native Windows ARM64 llama-server and llama-bench against a matched local GenieX backend.
 [CmdletBinding()]
 param(
-    [string]$Output = "$env:LOCALAPPDATA\Unsloth\Hexagon\93cf736",
+    [string]$Output = "$env:LOCALAPPDATA\Unsloth\Hexagon\93cf736-mb3",
     [string]$GenieX = "$env:LOCALAPPDATA\GenieX",
     [string]$LlvmBin = "$env:USERPROFILE\.unsloth\tools\llvm-arm64\LLVM\bin",
     [ValidateRange(1,64)][int]$Jobs = 3
@@ -55,6 +55,24 @@ git -C $sourceDir fetch --depth 1 https://github.com/qualcomm/llama.cpp.git $rev
 Assert-BuildStep "fetch pinned source"
 git -C $sourceDir checkout --detach $revision
 Assert-BuildStep "checkout pinned source"
+
+# Backport upstream Qwen4 pre-tokenization to the pinned host. It shares
+# Qwen3.5's regex but takes exact vocabulary matches before BPE merges.
+$vocabPath = Join-Path $sourceDir "src\llama-vocab.cpp"
+$vocab = [IO.File]::ReadAllText($vocabPath)
+$anchor = 'tokenizer_pre == "qwen35") {'
+if ($vocab.IndexOf($anchor) -lt 0 -or $vocab.IndexOf($anchor) -ne $vocab.LastIndexOf($anchor)) {
+    throw "Unexpected tokenizer source in pinned llama.cpp."
+}
+$qwen4 = @"
+tokenizer_pre == "qwen4") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                ignore_merges = true;
+                clean_spaces = false;
+            } else if (
+                    tokenizer_pre == "qwen35") {
+"@
+[IO.File]::WriteAllText($vocabPath, $vocab.Replace($anchor, $qwen4))
 
 # Import the matching host backend. No DSP SDK, rebuilt DSP binaries or signing changes.
 @'
