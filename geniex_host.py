@@ -12,8 +12,8 @@ import argparse
 import hmac
 import json
 import os
-import queue
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -23,9 +23,12 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs
 
 import httpx
+
+import geniex_exports
+import hexagon_server
 
 _HIDDEN = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # CREATE_NO_WINDOW
 _HOP_HEADERS = {
@@ -157,6 +160,18 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def _json_rows(output: str) -> Optional[list[dict[str, Any]]]:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\[", output):
+        try:
+            value, _end = decoder.raw_decode(output, match.start())
+        except ValueError:
+            continue
+        if isinstance(value, list):
+            return [row for row in value if isinstance(row, dict)]
+    return None
+
+
 class GenieX:
     """Wrapper around geniex.exe CLI for catalog queries, pulling, and removing models."""
 
@@ -223,13 +238,8 @@ class GenieX:
             ):
                 return list(self._cached_models_cache[1])
             code, output = self.run("list", "--format", "json", timeout=60.0)
-            start = output.find("[")
-            if code or start < 0:
-                return []
-            try:
-                data = json.loads(output[start:])
-                rows = [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
-            except ValueError:
+            rows = None if code else _json_rows(output)
+            if rows is None:
                 return []
             self._cached_models_cache = (time.monotonic(), rows)
             return list(rows)
@@ -245,6 +255,50 @@ class GenieX:
     def _geniex_data_dir(self) -> Path:
         env_dir = os.environ.get("GENIEX_DATADIR", "").strip()
         return Path(os.path.expanduser(env_dir)) if env_dir else (Path.home() / ".cache" / "geniex")
+
+    def runtime_error(self, row: dict[str, Any]) -> Optional[str]:
+        if not row["checkpoint"].lower().startswith("tablinum/moon-beam-3-"):
+            return None
+        server = os.environ.get("UNSLOTH_HEXAGON_SERVER", "").strip()
+        if server:
+            # Both ARM64 builds report the same upstream commit. Inspect the
+            # tokenizer names in the loaded library instead of trusting a folder name.
+            import mmap
+
+            library = Path(server).with_name("llama.dll")
+            try:
+                with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                    if image.find(b"qwen4exp\x00") >= 0 and image.find(b"qwen4\x00") < 0:
+                        return "Moon-Beam 3 needs the Qwen4 tokenizer. Rebuild with build_hexagon.ps1 and run_hexagon.ps1."
+            except (OSError, ValueError):
+                # A custom statically linked server need not ship llama.dll.
+                pass
+            return None
+        _, output, _ = self.version_info()
+        if re.search(r"LlamaCPP Runtime Hash:\s*93cf736", output):
+            return "Moon-Beam 3 requires a Qwen4 tokenizer. GenieX runtime 93cf736 cannot load it."
+        return None
+
+    def check_pull_space(self, row: dict[str, Any]) -> None:
+        """Check the cache volume before starting a known single-file download."""
+        filename = row.get("text_gguf")
+        needed = row.get("weight_bytes")
+        if not filename or not isinstance(needed, int) or row.get("downloaded"):
+            return
+        directory = self._geniex_data_dir() / "models" / row["checkpoint"].split(":", 1)[0]
+        try:
+            # A sparse or preallocated file can report the full logical length
+            # before the downloader has written any weights.
+            while not directory.exists() and directory.parent != directory:
+                directory = directory.parent
+            free = shutil.disk_usage(directory).free
+        except OSError:
+            return
+        if needed > free:
+            raise ValueError(
+                f"{filename} requires {needed / 1e9:.2f} GB of free space in the GenieX cache. "
+                f"Only {free / 1e9:.2f} GB is free."
+            )
 
     def _precision_meta(
         self, name: str, precision: Optional[str], fallback_bytes: Any
@@ -298,9 +352,7 @@ class GenieX:
                 return
             self._exports_synced_at = now
         try:
-            import convert_to_hexagon
-
-            convert_to_hexagon.scan_studio_exports(self._geniex_data_dir(), auto_quantize=False)
+            geniex_exports.scan_studio_exports(self._geniex_data_dir())
         except Exception:
             pass
 
@@ -372,6 +424,9 @@ class GenieX:
                 "size": size_gb,
                 "n_layers": int(preset.get("n_layers") or 40),
                 "min_ram_gb": int(preset.get("min_ram_gb") or 8),
+                "text_gguf": preset.get("text_gguf"),
+                "weight_bytes": preset.get("weight_bytes"),
+                "revision": preset.get("revision"),
                 "mtp_file": preset.get("mtp_file"),
                 "mtp_path": mtp_path,
                 "downloaded": downloaded,
@@ -415,27 +470,73 @@ class GenieX:
 
 
 class Serving:
-    """Manages the single active `geniex serve` child process."""
-
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.respawn_lock = threading.Lock()
+        self.model_lock = threading.Lock()
         self.process: Optional[subprocess.Popen] = None
+        self.starting: Optional[subprocess.Popen] = None
         self.model_id: Optional[str] = None
         self.tag: Optional[str] = None
         self.ctx: Optional[int] = None
         self.port: Optional[int] = None
         self.desired_load: Optional[dict[str, Any]] = None
+        self.generation = 0
+        self.loading_id: Optional[str] = None
+        self.device: Optional[str] = None
+        self.transport: Optional[str] = None
+        self.ngl: Optional[int] = None
+        self.last_stop: Optional[float] = None
+
+    def supersede(self) -> int:
+        """Drop the desired model and return the new generation; call with self.lock held."""
+        self.desired_load = None
+        self.loading_id = None
+        self.generation += 1
+        return self.generation
 
     def alive(self) -> bool:
-        return self.process is not None and self.process.poll() is None
+        process = self.process  # read once: another thread may clear it
+        return process is not None and process.poll() is None
 
-    def stop(self) -> None:
+    def stop(self, generation: Optional[int] = None) -> bool:
         with self.lock:
-            process, self.process = self.process, None
+            if generation is not None and generation != self.generation:
+                return False
+            doomed = [self.process, self.starting]
+            self.process = self.starting = None
             self.model_id = self.tag = self.ctx = self.port = None
-        if process is not None:
-            _kill_process_tree(process)
+            self.device = self.transport = self.ngl = None
+        for process in doomed:
+            if process is not None:
+                _kill_process_tree(process)
+                with self.lock:
+                    self.last_stop = time.monotonic()
+        return True
+
+    def load_profile(self, cache: Path, size_gb: float, generation: int) -> dict[str, Any]:
+        """Allow Windows to reclaim the previous HTP buffers before choosing placement."""
+        with self.lock:
+            stopped = self.last_stop
+        profile = detect_system_profile(cache)
+        if stopped is None or size_gb <= 0:
+            return profile
+        target = min(size_gb + 1.5, profile["total_ram_gb"] * 0.65)
+        while profile["avail_ram_gb"] < target and time.monotonic() - stopped < 5:
+            with self.lock:
+                if self.generation != generation:
+                    break
+            time.sleep(0.25)
+            profile = detect_system_profile(cache)
+        return profile
+
+    def track_starting(self, process: subprocess.Popen, generation: int) -> bool:
+        with self.lock:
+            if generation == self.generation:
+                self.starting = process
+                return True
+        _kill_process_tree(process)
+        return False
 
 
 def detect_system_profile(cache_dir: Optional[Path] = None) -> dict[str, Any]:
@@ -497,6 +598,11 @@ def detect_system_profile(cache_dir: Optional[Path] = None) -> dict[str, Any]:
     }
 
 
+def step_down_ctx_size(requested: int, previous: Optional[int]) -> int:
+    ceiling = min(requested, previous) if isinstance(previous, int) and previous > 0 else requested
+    return min(ceiling, max(4096, ceiling // 2))
+
+
 def plan_model_execution(
     row: dict[str, Any],
     profile: Optional[dict[str, Any]] = None,
@@ -520,7 +626,8 @@ def plan_model_execution(
     disable_htp_tuning = os.environ.get("UNSLOTH_DISABLE_HEXAGON_TUNING", "").strip().lower() in ("1", "true", "yes")
     mtp_path = None if disable_mtp else (row.get("mtp_path") or None)
 
-    ssd_offload = size_gb > usable_npu_ram_gb
+    runtime = str(row.get("runtime") or "llama_cpp").strip().lower()
+    ssd_offload = runtime != "qairt" and size_gb > min(usable_npu_ram_gb, avail_ram_gb)
     if total_ram_gb <= 10.0:
         max_ctx = 4096
     elif total_ram_gb <= 20.0:
@@ -540,7 +647,6 @@ def plan_model_execution(
     req_ctx = int(requested_ctx) if isinstance(requested_ctx, (int, float)) and int(requested_ctx) > 0 else 8192
     ctx = min(req_ctx, max_ctx)
 
-    runtime = str(row.get("runtime") or "llama_cpp").strip().lower()
     attempts: list[dict[str, Any]] = []
     if not ssd_offload:
         tier = "in_ram_npu"
@@ -578,7 +684,7 @@ def plan_model_execution(
                 attempts.append({"compute": "npu", "ngl": 0, "use_mtp": False, "ctx": ctx, "warm_timeout": 540.0})
                 attempts.append({"compute": "cpu", "ngl": None, "use_mtp": False, "ctx": ctx, "warm_timeout": 240.0})
         else:
-            ngl = max(4, min(total_layers - 2, int((usable_npu_ram_gb * 0.72 / size_gb) * total_layers)))
+            ngl = max(4, min(total_layers - 2, int((min(usable_npu_ram_gb, avail_ram_gb) * 0.72 / size_gb) * total_layers)))
             half_ngl = max(4, ngl // 2)
             if mtp_path:
                 attempts.append({"compute": "npu", "ngl": ngl, "use_mtp": True, "ctx": ctx, "warm_timeout": 90.0})
@@ -611,15 +717,33 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _relay(process: subprocess.Popen, tail: list[str]) -> None:
+def _relay(process: subprocess.Popen, tail: list[str], offloaded: threading.Event, direct: bool) -> None:
     if process.stdout is None:
         return
     for line in process.stdout:
         clean = _ANSI_RE.sub("", line).rstrip()
         if clean:
+            if hexagon_server.htp_buffer(clean):
+                offloaded.set()
+            elif direct and not re.search(r"offloaded \d+/|HTP0 power mode|^.* E ", clean):
+                # The extra verbosity needed for the buffer line can include prompt text.
+                continue
             tail.append(clean)
             del tail[:-80]
             log(clean, "Process")
+
+
+def _geniex_keepalive_seconds() -> int:
+    """Return idle keepalive seconds for `geniex serve` (default 300s, honors UNSLOTH_GENIEX_KEEPALIVE / UNSLOTH_MODEL_IDLE_TTL)."""
+    for env_var in ("UNSLOTH_GENIEX_KEEPALIVE", "UNSLOTH_MODEL_IDLE_TTL"):
+        raw = os.environ.get(env_var, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                return 0 if val <= 0 else max(60, val)
+            except ValueError:
+                pass
+    return 300
 
 
 def _translate_flm_args(flm_args: Optional[str]) -> list[str]:
@@ -654,6 +778,8 @@ def make_handler(
     serving: Serving,
     api_key: str,
 ):
+    direct_key = secrets.token_urlsafe(32)
+    direct_headers = {"Authorization": f"Bearer {direct_key}"}
     client = httpx.Client(
         trust_env=False,
         timeout=httpx.Timeout(600.0, connect=10.0),
@@ -677,16 +803,24 @@ def make_handler(
         def log_message(self, fmt, *args) -> None:
             pass
 
-        def _json(self, status: int, payload: Any) -> None:
+        def _json(
+            self,
+            status: int,
+            payload: Any,
+            close: bool = False,
+        ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
         def _error(self, status: int, message: str) -> None:
-            self._json(status, {"error": {"message": message, "type": "server_error"}})
+            self._json(status, {"error": {"message": message, "type": "server_error"}}, close = True)
 
         def _authorized(self) -> bool:
             if self.path == "/live":
@@ -716,7 +850,9 @@ def make_handler(
                             {
                                 "model_name": serving.model_id,
                                 "checkpoint": serving.tag,
-                                "device": "npu",
+                                "device": serving.device,
+                                "transport": serving.transport,
+                                "ngl": serving.ngl,
                                 "recipe": "flm",
                                 "loaded": True,
                                 "recipe_options": {"ctx_size": serving.ctx},
@@ -766,11 +902,49 @@ def make_handler(
             else:
                 self._json(200, {"status": "success"})
 
+        def _pull_text(self, row: dict[str, Any]) -> None:
+            last = -1
+
+            def emit(event: str, **data: Any) -> None:
+                payload = json.dumps({"model": row["id"], **data})
+                self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            def progress(percent: int) -> None:
+                nonlocal last
+                if percent > last:
+                    last = percent
+                    emit("progress", status = "downloading", percent = percent)
+
+            self.close_connection = True
+            progress(0)
+            try:
+                if not row.get("downloaded"):
+                    geniex_exports.pull_text_gguf(geniex._geniex_data_dir(), row, progress)
+                geniex.invalidate_cache()
+                if not find(row["id"]).get("downloaded"):
+                    raise RuntimeError(
+                        "GenieX did not list the downloaded model. Check the cache for an unfinished GenieX pull."
+                    )
+            except Exception as exc:
+                emit("error", error = str(exc))
+                return
+            emit("complete", status = "success", percent = 100)
+
         def _pull(self, body: dict[str, Any]) -> None:
             try:
                 row = find(str(body.get("model_name") or ""))
             except Exception as exc:  # noqa: BLE001
                 self._error(404, str(exc))
+                return
+            try:
+                geniex.check_pull_space(row)
+            except ValueError as exc:
+                self._error(507, str(exc))
+                return
+            error = geniex.runtime_error(row)
+            if error:
+                self._error(409, error)
                 return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -778,14 +952,18 @@ def make_handler(
             self.send_header("Connection", "close")
             self.end_headers()
 
+            if row.get("text_gguf"):
+                self._pull_text(row)
+                return
+
             cmd = [str(geniex.binary), "pull", row["checkpoint"], "--skip-update"]
             log(f"Pulling model: {' '.join(cmd)}")
             try:
                 proc = subprocess.Popen(
                     cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
+                    stdout = subprocess.PIPE,
+                    stderr = subprocess.STDOUT,
+                    stdin = subprocess.DEVNULL,
                     **_HIDDEN,
                 )
             except OSError as exc:
@@ -801,7 +979,7 @@ def make_handler(
             try:
                 assert proc.stdout is not None
                 while True:
-                    chunk = proc.stdout.read(256)
+                    chunk = proc.stdout.read1(256)
                     if not chunk:
                         break
                     buf.extend(chunk)
@@ -811,7 +989,7 @@ def make_handler(
                         if idx_r < 0 and idx_n < 0:
                             break
                         cut = idx_r if (idx_n < 0 or (0 <= idx_r < idx_n)) else idx_n
-                        raw_line = bytes(buf[:cut]).decode("utf-8", errors="replace")
+                        raw_line = bytes(buf[:cut]).decode("utf-8", errors = "replace")
                         del buf[: cut + 1]
                         clean = _ANSI_RE.sub("", raw_line).strip()
                         if not clean:
@@ -830,7 +1008,7 @@ def make_handler(
                             tail.append(clean)
                             del tail[:-30]
                             log(clean, "Process")
-                code = proc.wait(timeout=30.0)
+                code = proc.wait(timeout = 30.0)
             except (BrokenPipeError, ConnectionResetError):
                 _kill_process_tree(proc)
                 self.close_connection = True
@@ -864,15 +1042,21 @@ def make_handler(
             *,
             step_down_ctx: bool = False,
             prev_ctx: Optional[int] = None,
+            generation: int,
         ) -> tuple[Optional[dict[str, Any]], str]:
-            # Stop previous child BEFORE probing available RAM so freed weights count as headroom
-            serving.stop()
+            superseded = "Another load or unload replaced this model."
+            if not serving.stop(generation):
+                return None, superseded
             eff_req_ctx = int(requested_ctx)
             if step_down_ctx:
-                base_ctx = int(prev_ctx) if isinstance(prev_ctx, int) and prev_ctx > 0 else eff_req_ctx
-                eff_req_ctx = max(4096, min(eff_req_ctx, base_ctx) // 2)
+                eff_req_ctx = step_down_ctx_size(eff_req_ctx, prev_ctx)
 
-            profile = detect_system_profile(geniex._geniex_data_dir())
+            profile = serving.load_profile(
+                geniex._geniex_data_dir(), float(row.get("size") or 0.0), generation
+            )
+            with serving.lock:
+                if serving.generation != generation:
+                    return None, superseded
             plan = plan_model_execution(row, profile, requested_ctx=eff_req_ctx)
             plan_ctx = int(plan["ctx"])
             # Explicit user env vars always take precedence over default plan tuning overrides
@@ -887,7 +1071,21 @@ def make_handler(
             env_draft_min = os.environ.get("UNSLOTH_DRAFT_MIN", "").strip()
             env_compute = os.environ.get("UNSLOTH_COMPUTE", "").strip().lower()
 
-            last_error = "Failed to start GenieX."
+            server = os.environ.get("UNSLOTH_HEXAGON_SERVER", "").strip()
+            direct = bool(server and not is_qairt and env_compute in ("", "npu"))
+            auth = direct_headers if direct else {}
+            if direct:
+                child_env["LLAMA_API_KEY"] = direct_key
+                child_env.pop("LLAMA_ARG_API_KEY_FILE", None)
+                if env_spec_type or "--spec-type" in flm_extra:
+                    return None, "Speculative decoding requires GenieX. Unset UNSLOTH_HEXAGON_SERVER."
+                try:
+                    gguf = hexagon_server.cached_gguf(geniex._geniex_data_dir(), row["checkpoint"])
+                except (ValueError, OSError) as exc:
+                    return None, f"Cannot open cached GGUF: {exc}"
+                if "--power-mode" in flm_extra:
+                    child_env.setdefault("GGML_HEXAGON_POWER_MODE", flm_extra[flm_extra.index("--power-mode") + 1])
+            last_error = "No positive NPU layer count fits. Free memory or choose a smaller model."
             for idx, attempt in enumerate(plan["attempts"]):
                 attempt_ctx = int(attempt.get("ctx") or plan_ctx)
                 attempt_warm_timeout = float(attempt.get("warm_timeout") or warm_timeout)
@@ -897,35 +1095,49 @@ def make_handler(
                     else attempt["compute"]
                 )
                 port = _free_port()
-                cmd = [
-                    str(geniex.binary),
-                    "serve",
-                    "--host",
-                    f"127.0.0.1:{port}",
-                    "-c",
-                    eff_compute,
-                    "--model",
-                    row["checkpoint"],
-                ]
-                if not is_qairt:
-                    cmd.extend(["--nctx", str(attempt_ctx)])
-                cmd.extend(["--keepalive", "3600", "--skip-update", *flm_extra])
-                if plan["ssd_offload"] and eff_compute in ("npu", "hybrid") and "--power-mode" not in flm_extra:
-                    cmd.extend(["--power-mode", "burst"])
-                if not is_qairt and eff_compute != "cpu" and attempt.get("ngl") is not None:
-                    cmd.extend(["--ngl", str(attempt["ngl"])])
-                if not is_qairt and attempt.get("use_mtp") and plan.get("mtp_path"):
-                    cmd.extend(["--spec-type", "draft-mtp", "--draft-model", str(plan["mtp_path"])])
-                elif not is_qairt and env_spec_type and "--spec-type" not in flm_extra and eff_compute == "npu":
-                    cmd.extend(["--spec-type", env_spec_type])
-                    if env_draft_model and "--draft-model" not in flm_extra:
-                        cmd.extend(["--draft-model", env_draft_model])
-                    if env_draft_tokens and "--draft-tokens" not in flm_extra:
-                        cmd.extend(["--draft-tokens", env_draft_tokens])
-                    if env_draft_min and "--draft-min" not in flm_extra:
-                        cmd.extend(["--draft-min", env_draft_min])
-                    elif env_spec_type.startswith("ngram") and "--draft-min" not in flm_extra:
-                        cmd.extend(["--draft-min", "1"])
+                ngl = None if is_qairt or eff_compute == "cpu" else attempt.get("ngl")
+                if direct:
+                    if eff_compute != "npu" or not ngl or attempt.get("use_mtp"):
+                        continue
+                    try:
+                        cmd = hexagon_server.command(
+                            server, gguf, row["checkpoint"], port, attempt_ctx, ngl, profile["avail_ram_gb"]
+                        )
+                    except ValueError as exc:
+                        return None, str(exc)
+                else:
+                    cmd = [
+                        str(geniex.binary),
+                        "serve",
+                        "--host",
+                        f"127.0.0.1:{port}",
+                        "-c",
+                        eff_compute,
+                        "--model",
+                        row["checkpoint"],
+                    ]
+                    if not is_qairt:
+                        cmd.extend(["--nctx", str(attempt_ctx)])
+                    keepalive = _geniex_keepalive_seconds()
+                    if keepalive:
+                        cmd.extend(["--keepalive", str(keepalive)])
+                    cmd.extend(["--skip-update", *flm_extra])
+                    if plan["ssd_offload"] and eff_compute in ("npu", "hybrid") and "--power-mode" not in flm_extra:
+                        cmd.extend(["--power-mode", "burst"])
+                    if not is_qairt and eff_compute != "cpu" and attempt.get("ngl") is not None:
+                        cmd.extend(["--ngl", str(attempt["ngl"])])
+                    if not is_qairt and attempt.get("use_mtp") and plan.get("mtp_path"):
+                        cmd.extend(["--spec-type", "draft-mtp", "--draft-model", str(plan["mtp_path"])])
+                    elif not is_qairt and env_spec_type and "--spec-type" not in flm_extra and eff_compute == "npu":
+                        cmd.extend(["--spec-type", env_spec_type])
+                        if env_draft_model and "--draft-model" not in flm_extra:
+                            cmd.extend(["--draft-model", env_draft_model])
+                        if env_draft_tokens and "--draft-tokens" not in flm_extra:
+                            cmd.extend(["--draft-tokens", env_draft_tokens])
+                        if env_draft_min and "--draft-min" not in flm_extra:
+                            cmd.extend(["--draft-min", env_draft_min])
+                        elif env_spec_type.startswith("ngram") and "--draft-min" not in flm_extra:
+                            cmd.extend(["--draft-min", "1"])
 
                 log(
                     f"Starting [{plan['tier']}] attempt {idx + 1}/{len(plan['attempts'])} "
@@ -948,9 +1160,12 @@ def make_handler(
                     last_error = f"GenieX failed to start: {exc}"
                     continue
 
+                if not serving.track_starting(process, generation):
+                    return None, superseded
                 tail: list[str] = []
-                threading.Thread(target=_relay, args=(process, tail), daemon=True).start()
-                deadline = time.monotonic() + 60.0
+                offloaded = threading.Event()
+                threading.Thread(target=_relay, args=(process, tail, offloaded, direct), daemon=True).start()
+                deadline = time.monotonic() + (attempt_warm_timeout if direct else 60.0)
                 http_ready = False
                 early_err: Optional[str] = None
                 while time.monotonic() < deadline:
@@ -967,7 +1182,7 @@ def make_handler(
                         early_err = f"GenieX exited early: {reason}"
                         break
                     try:
-                        resp = client.get(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
+                        resp = client.get(f"http://127.0.0.1:{port}/v1/models", headers=auth, timeout=2.0)
                         if resp.status_code == 200:
                             http_ready = True
                             break
@@ -985,6 +1200,7 @@ def make_handler(
                 try:
                     warm = client.post(
                         f"http://127.0.0.1:{port}/v1/chat/completions",
+                        headers=auth,
                         json={
                             "model": row["checkpoint"],
                             "messages": [{"role": "user", "content": "hi"}],
@@ -1006,24 +1222,46 @@ def make_handler(
                     log(f"Attempt {idx + 1} failed ({last_error}); trying fallback if available...")
                     continue
 
+                if direct and not offloaded.wait(1.0):
+                    _kill_process_tree(process)
+                    return None, "No HTP0 model buffer reported. Refusing an unverified NPU load."
+                transport = "llama-server" if direct else "geniex"
+                device = "cpu" if ngl == 0 else eff_compute
                 with serving.lock:
-                    serving.process = process
-                    serving.model_id = row["id"]
-                    serving.tag = row["checkpoint"]
-                    serving.ctx = attempt_ctx
-                    serving.port = port
-                    serving.desired_load = {
-                        "row": row,
-                        "requested_ctx": int(requested_ctx),
-                        "flm_args": flm_args,
-                        "last_ctx": attempt_ctx,
-                    }
+                    replaced = serving.generation != generation
+                    if not replaced:
+                        serving.starting = None
+                        serving.loading_id = None
+                        serving.process = process
+                        serving.model_id = row["id"]
+                        serving.tag = row["checkpoint"]
+                        serving.ctx = attempt_ctx
+                        serving.port = port
+                        serving.device = device
+                        serving.transport = transport
+                        serving.ngl = ngl
+                        serving.desired_load = {
+                            "row": row,
+                            "requested_ctx": int(requested_ctx),
+                            "flm_args": flm_args,
+                            "last_ctx": attempt_ctx,
+                        }
+                if replaced:
+                    _kill_process_tree(process)
+                    return None, superseded
                 log(
                     f"Loaded {row['checkpoint']} ({row['id']}) tier={plan['tier']} "
-                    f"compute={attempt['compute']} ngl={attempt.get('ngl')} mtp={attempt.get('use_mtp')} "
+                    f"transport={transport} device={device} ngl={ngl} mtp={attempt.get('use_mtp')} "
                     f"on port {port} (ctx={attempt_ctx})"
                 )
-                return {"status": "success", "model_name": row["id"], "tier": plan["tier"]}, ""
+                result = {
+                    "status": "success", "model_name": row["id"], "tier": plan["tier"],
+                    "device": device, "ngl": ngl, "transport": transport,
+                }
+                if direct:
+                    result["ubatch_size"] = int(cmd[cmd.index("--ubatch-size") + 1])
+                    result["kv"] = cmd[cmd.index("--cache-type-k") + 1] if "--cache-type-k" in cmd else "inherit"
+                return result, ""
 
             return None, last_error
 
@@ -1047,6 +1285,7 @@ def make_handler(
                     ):
                         return serving.port, serving.tag, None
                     desired = serving.desired_load
+                    generation = serving.generation
                 if desired is None:
                     return None, None, None
                 log(
@@ -1057,8 +1296,9 @@ def make_handler(
                     desired["row"],
                     int(desired["requested_ctx"]),
                     desired.get("flm_args"),
-                    step_down_ctx=step_down_ctx,
-                    prev_ctx=desired.get("last_ctx"),
+                    step_down_ctx = step_down_ctx,
+                    prev_ctx = desired.get("last_ctx"),
+                    generation = generation,
                 )
                 if result is not None:
                     with serving.lock:
@@ -1066,39 +1306,55 @@ def make_handler(
                 return None, None, err
 
         def _load(self, body: dict[str, Any]) -> None:
-            geniex.invalidate_cache()
-            name = str(body.get("model_name") or "")
-            try:
-                row = find(name)
-            except Exception as exc:  # noqa: BLE001
-                self._error(404, str(exc))
-                return
+            # Keep catalog lookup and reservation atomic with removal, without
+            # holding the lock during warmup (delete must still be able to cancel it).
+            with serving.model_lock:
+                geniex.invalidate_cache()
+                name = str(body.get("model_name") or "")
+                try:
+                    row = find(name)
+                except Exception as exc:  # noqa: BLE001
+                    self._error(404, str(exc))
+                    return
 
-            requested_ctx = (
-                body.get("ctx_size")
-                if isinstance(body.get("ctx_size"), int) and body.get("ctx_size") > 0
-                else (row.get("max_context_window") or 8192)
-            )
+                error = geniex.runtime_error(row)
+                if error:
+                    self._error(409, error)
+                    return
+                requested_ctx = (
+                    body.get("ctx_size")
+                    if isinstance(body.get("ctx_size"), int) and body.get("ctx_size") > 0
+                    else (row.get("max_context_window") or 8192)
+                )
+                with serving.lock:
+                    generation = serving.supersede()
+                    serving.loading_id = row["id"]
             result, last_error = self._start_serving(
                 row,
                 int(requested_ctx),
                 body.get("flm_args"),
-                step_down_ctx=False,
+                generation = generation,
             )
             if result is not None:
                 self._json(200, result)
                 return
             with serving.lock:
-                serving.desired_load = None
+                if serving.generation == generation:
+                    serving.loading_id = None
+                    serving.desired_load = None
             self._error(500, f"Failed to load model '{row['id']}': {last_error}")
 
         def _unload(self, body: dict[str, Any]) -> None:
             with serving.lock:
-                serving.desired_load = None
-            serving.stop()
+                generation = serving.supersede()
+            serving.stop(generation)
             self._json(200, {"status": "success"})
 
         def _delete(self, body: dict[str, Any]) -> None:
+            with serving.model_lock:
+                self._remove_model(body)
+
+        def _remove_model(self, body: dict[str, Any]) -> None:
             try:
                 row = find(str(body.get("model_name") or ""))
             except Exception as exc:  # noqa: BLE001
@@ -1110,14 +1366,16 @@ def make_handler(
                 return
             with serving.lock:
                 desired_id = (serving.desired_load or {}).get("row", {}).get("id")
-                if serving.model_id == row["id"] or desired_id == row["id"]:
-                    serving.desired_load = None
-            if serving.model_id == row["id"]:
-                serving.stop()
-            code, output = geniex.run("remove", row["checkpoint"], "-y", timeout=120.0)
+                in_use = row["id"] in (serving.model_id, desired_id, serving.loading_id)
+                if in_use:
+                    generation = serving.supersede()
+            if in_use:
+                serving.stop(generation)
+            geniex_exports.forget_export(geniex._geniex_data_dir(), row["checkpoint"])
+            code, output = geniex.run("remove", row["checkpoint"], "-y", timeout = 120.0)
             if code and ":" in row["checkpoint"]:
                 code, output = geniex.run(
-                    "remove", row["checkpoint"].split(":", 1)[0], "-y", timeout=120.0
+                    "remove", row["checkpoint"].split(":", 1)[0], "-y", timeout = 120.0
                 )
             geniex.invalidate_cache()
             if code:
@@ -1126,11 +1384,21 @@ def make_handler(
                 self._json(200, {"status": "success"})
 
         def _proxy(self, method: str) -> None:
+            # On Windows, closing a socket with unread POST bytes can reset the connection
+            # before the client receives a 503.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self._error(400, "Invalid Content-Length")
+                return
+            raw = self.rfile.read(length) if method == "POST" else b""
             with serving.lock:
                 port, tag = (serving.port, serving.tag) if serving.alive() else (None, None)
             if port is None:
                 if method == "POST" and serving.desired_load is not None:
-                    port, tag, respawn_err = self._ensure_alive_or_respawn(step_down_ctx=True)
+                    port, tag, respawn_err = self._ensure_alive_or_respawn(step_down_ctx = True)
                     if port is None:
                         self._error(
                             503,
@@ -1143,11 +1411,6 @@ def make_handler(
                         f"No route {self.path}, and no NPU model is loaded.",
                     )
                     return
-            raw = (
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                if method == "POST"
-                else b""
-            )
             payload_obj: Optional[dict[str, Any]] = None
             is_stream = False
             if raw and "json" in (self.headers.get("Content-Type") or ""):
@@ -1169,6 +1432,9 @@ def make_handler(
                 except ValueError:
                     pass
             headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_HEADERS}
+            with serving.lock:
+                if serving.transport == "llama-server":
+                    headers.update(direct_headers)
             t_start = time.monotonic()
             t_first: Optional[float] = None
             token_chunks = 0
@@ -1178,28 +1444,32 @@ def make_handler(
                     with client.stream(
                         method,
                         f"http://127.0.0.1:{port}{self.path}",
-                        content=raw or None,
-                        headers=headers,
+                        content = raw or None,
+                        headers = headers,
                     ) as upstream:
+                        # Once headers are sent, never respawn geniex and replay the request.
+                        headers_sent = True
                         self.send_response(upstream.status_code)
                         for key, value in upstream.headers.items():
                             if key.lower() not in _HOP_HEADERS:
                                 self.send_header(key, value)
                         self.send_header("Connection", "close")
                         self.end_headers()
-                        headers_sent = True
                         if not is_stream or upstream.status_code != 200:
                             for chunk in upstream.iter_raw():
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                         else:
-                            # Relay SSE lines and inject timings into the final finish_reason chunk
                             for line in upstream.iter_lines():
                                 if not line:
                                     self.wfile.write(b"\n")
                                     self.wfile.flush()
                                     continue
-                                if line.startswith("data:") and line != "data:[DONE]" and line != "data: [DONE]":
+                                if (
+                                    line.startswith("data:")
+                                    and line != "data:[DONE]"
+                                    and line != "data: [DONE]"
+                                ):
                                     now = time.monotonic()
                                     try:
                                         obj = json.loads(line[5:].strip())
@@ -1207,13 +1477,24 @@ def make_handler(
                                         obj = None
                                     if isinstance(obj, dict):
                                         choices = obj.get("choices") or []
-                                        first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                                        first_choice = (
+                                            choices[0]
+                                            if choices and isinstance(choices[0], dict)
+                                            else {}
+                                        )
                                         delta = first_choice.get("delta") or {}
-                                        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                                        if (
+                                            delta.get("content")
+                                            or delta.get("reasoning_content")
+                                            or delta.get("tool_calls")
+                                        ):
                                             if t_first is None:
                                                 t_first = now
                                             token_chunks += 1
-                                        if first_choice.get("finish_reason") is not None and "timings" not in obj:
+                                        if (
+                                            first_choice.get("finish_reason") is not None
+                                            and "timings" not in obj
+                                        ):
                                             if t_first is None:
                                                 t_first = now
                                             prompt_ms = max(1.0, (t_first - t_start) * 1000.0)
@@ -1223,13 +1504,15 @@ def make_handler(
                                                 "prompt_ms": round(prompt_ms, 2),
                                                 "predicted_n": n_pred,
                                                 "predicted_ms": round(pred_ms, 2),
-                                                "predicted_per_second": round(n_pred / (pred_ms / 1000.0), 2),
+                                                "predicted_per_second": round(
+                                                    n_pred / (pred_ms / 1000.0), 2
+                                                ),
                                             }
                                             line = "data: " + json.dumps(obj)
                                 self.wfile.write((line + "\n").encode("utf-8"))
                                 self.wfile.flush()
                     break
-                except (BrokenPipeError, ConnectionResetError) as exc:
+                except (BrokenPipeError, ConnectionResetError):
                     if (
                         not headers_sent
                         and req_attempt == 0
@@ -1237,7 +1520,7 @@ def make_handler(
                         and serving.desired_load is not None
                     ):
                         new_port, new_tag, respawn_err = self._ensure_alive_or_respawn(
-                            step_down_ctx=True, force=True, expected_port=port
+                            step_down_ctx = True, force = True, expected_port = port
                         )
                         if new_port is not None:
                             port, tag = new_port, new_tag
@@ -1248,7 +1531,9 @@ def make_handler(
                             t_first = None
                             token_chunks = 0
                             continue
-                        self._error(503, f"Qualcomm GenieX did not answer and respawn failed: {respawn_err}")
+                        self._error(
+                            503, f"Qualcomm GenieX did not answer and respawn failed: {respawn_err}"
+                        )
                     break
                 except (httpx.HTTPError, OSError) as exc:
                     if (
@@ -1260,14 +1545,16 @@ def make_handler(
                         child_healthy = serving.alive()
                         if child_healthy:
                             try:
-                                probe = client.get(f"http://127.0.0.1:{port}/v1/models", timeout=1.0)
+                                probe = client.get(
+                                    f"http://127.0.0.1:{port}/v1/models", headers = headers, timeout = 1.0
+                                )
                                 child_healthy = probe.status_code == 200
                             except (httpx.HTTPError, OSError):
                                 child_healthy = False
                         new_port, new_tag, respawn_err = self._ensure_alive_or_respawn(
-                            step_down_ctx=True,
-                            force=not child_healthy,
-                            expected_port=port,
+                            step_down_ctx = True,
+                            force = not child_healthy,
+                            expected_port = port,
                         )
                         if new_port is not None:
                             port, tag = new_port, new_tag
@@ -1278,7 +1565,9 @@ def make_handler(
                             t_first = None
                             token_chunks = 0
                             continue
-                        self._error(503, f"Qualcomm GenieX did not answer and respawn failed: {respawn_err}")
+                        self._error(
+                            503, f"Qualcomm GenieX did not answer and respawn failed: {respawn_err}"
+                        )
                         break
                     if not headers_sent:
                         self._error(502, f"Qualcomm GenieX did not answer: {exc}")
@@ -1289,37 +1578,55 @@ def make_handler(
 
 
 def exit_with_parent(parent_pid: int, serving: Serving) -> None:
-    """Stop geniex serve and exit if Unsloth Studio dies without stopping us."""
     if sys.platform != "win32" or parent_pid <= 0:
         return
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(0x00100000, False, parent_pid)  # SYNCHRONIZE
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x00100000, False, parent_pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: the parent PID no longer exists.
+            raise SystemExit(0)
+        log(f"Parent monitor unavailable (Windows error {error})")
+        return
 
     def wait() -> None:
-        if handle:
-            kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
-        serving.stop()
-        os._exit(0)
+        try:
+            result = kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        finally:
+            kernel32.CloseHandle(handle)
+        if result == 0:  # WAIT_OBJECT_0
+            serving.stop()
+            os._exit(0)
+        log(f"Parent monitor wait failed ({result})")
 
-    threading.Thread(target=wait, daemon=True, name="parent-watch").start()
+    threading.Thread(target = wait, daemon = True, name = "parent-watch").start()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("cache_dir", type=Path)
-    parser.add_argument("config_dir", type=Path)
-    parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser = argparse.ArgumentParser(description = __doc__.splitlines()[0])
+    parser.add_argument("cache_dir", type = Path)
+    parser.add_argument("config_dir", type = Path)
+    parser.add_argument("--port", type = int, required = True)
+    parser.add_argument("--host", default = "127.0.0.1")
     args, _ = parser.parse_known_args(argv)
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding = "utf-8", errors = "replace")
+    os.environ.pop("UNSLOTH_STUDIO_NATIVE_PATH_LEASE_SECRET", None)
     geniex = GenieX(args.cache_dir)
     serving = Serving()
     exit_with_parent(os.getppid(), serving)
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port),
-        make_handler(geniex, serving, os.environ.get("LEMONADE_API_KEY", "")),
+        make_handler(geniex, serving, os.environ.pop("LEMONADE_API_KEY", "")),
     )
     server.daemon_threads = True
     log(f"Qualcomm GenieX NPU host on 127.0.0.1:{args.port} using {geniex.binary}")

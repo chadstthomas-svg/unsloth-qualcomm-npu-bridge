@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Update-proof shim manager for bridging Qualcomm Hexagon NPU support into Unsloth Studio.
+"""Runtime shim manager for bridging Qualcomm Hexagon NPU support into Unsloth Studio.
 
 Installs a lightweight `.pth` startup hook (`unsloth_qualcomm_npu_bridge.pth`) inside
-Unsloth Studio's `Lib\\site-packages` so Studio updates never overwrite or break the shim,
+Unsloth Studio's `Lib\\site-packages` for in-memory integration,
 while leaving all stock Unsloth Studio source files untouched on disk.
 
 Usage:
@@ -18,6 +18,7 @@ import argparse
 import os
 import py_compile
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def _resolve_studio_home() -> Path:
 STUDIO_HOME = _resolve_studio_home()
 SITE_PACKAGES = STUDIO_HOME / "unsloth_studio" / "Lib" / "site-packages"
 STUDIO_ROOT = SITE_PACKAGES / "studio"
-BRIDGE_HOME = Path.home() / ".unsloth" / "qualcomm-npu-bridge"
+BRIDGE_HOME = Path(os.environ.get("UNSLOTH_QUALCOMM_BRIDGE_HOME") or Path.home() / ".unsloth" / "qualcomm-npu-bridge").expanduser()
 PTH_FILE = SITE_PACKAGES / "unsloth_qualcomm_npu_bridge.pth"
 PTH_CONTENT = (
     'import os, sys; _d = os.environ.get("UNSLOTH_QUALCOMM_BRIDGE_HOME") '
@@ -60,6 +61,9 @@ TARGETS = (
 
 RUNTIME_FILES = (
     "runtime_hook.py",
+    "qualcomm_npu.py",
+    "geniex_exports.py",
+    "hexagon_server.py",
     "geniex_host.py",
     "convert_to_hexagon.py",
     "models.json",
@@ -121,9 +125,8 @@ def _merge_models_json(src: Path, dst: Path) -> None:
             dst_data["models"] = dst_models
             dst.write_text(json.dumps(dst_data, indent=2) + "\n", encoding="utf-8")
             print(f"[MERGED] {dst} (+{added} models, +{updated} metadata fields)")
-    except Exception:
-        shutil.copy2(src, dst)
-        print(f"[SYNCED] {dst}")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Cannot merge {dst}. Repair the catalog before reinstalling.") from exc
 
 
 def _sync_bridge_runtime_files() -> None:
@@ -148,31 +151,83 @@ def status() -> int:
     print(f"[{'INSTALLED' if pth_ok else 'MISSING'}] .pth hook: {PTH_FILE}")
 
     runtime_ok = True
-    for name in ("runtime_hook.py", "geniex_host.py", "models.json"):
+    for name in RUNTIME_FILES:
         p = BRIDGE_HOME / name
         exists = p.is_file()
         runtime_ok = runtime_ok and exists
         print(f"[{'OK' if exists else 'MISSING'}] runtime file: {p}")
 
-    hook_mod = sys.modules.get("runtime_hook")
-    hook_active = bool(hook_mod is not None and getattr(hook_mod, "is_installed", lambda: False)())
-    print(f"[{'ACTIVE' if hook_active else 'INACTIVE'}] in-process runtime_hook")
-
+    print("[INFO] Stock Studio source is expected. The bridge runs in memory.")
+    files_ok = True
     for rel in TARGETS:
         path = STUDIO_ROOT / rel
         bak = path.with_name(path.name + BAK_SUFFIX)
-        content = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        if not path.is_file():
+            print(f"[MISSING] {rel}")
+            files_ok = False
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace")
         legacy = MARKER in content
         state = "LEGACY-PATCHED" if legacy else "STOCK / UNMODIFIED"
         extra = f" (legacy_backup={'yes' if bak.is_file() else 'no'})" if bak.is_file() else ""
         print(f"[{state}] {rel}{extra}")
 
-    return 0 if (pth_ok and runtime_ok) else 1
+    if not (pth_ok and runtime_ok and files_ok):
+        print("[ACTION] Verify the selected Studio installation, then rerun --apply.")
+        return 1
+    python = STUDIO_HOME / "unsloth_studio" / "Scripts" / "python.exe"
+    print(f"[CHECK] Starting Studio Python: {python}", flush=True)
+    try:
+        return subprocess.run(
+            [str(python), str(Path(__file__).resolve()), "--probe"], timeout=30, check=False
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[ERROR] Could not check Studio: {exc}")
+        return 1
+
+
+def probe_studio() -> int:
+    """Run inside a fresh Studio interpreter so .pth failures cannot pass status."""
+    hook = sys.modules.get("runtime_hook")
+    if not hook or not getattr(hook, "is_installed", lambda: False)():
+        print("[INACTIVE] Check UNSLOTH_QUALCOMM_NPU_DISABLE and the Studio .pth file.")
+        return 1
+    actual = Path(hook.__file__).resolve()
+    print(f"[ACTIVE] {actual}")
+    if actual != (BRIDGE_HOME / "runtime_hook.py").resolve():
+        print(f"[ERROR] Expected bridge under {BRIDGE_HOME}. Check UNSLOTH_QUALCOMM_BRIDGE_HOME.")
+        return 1
+    sys.path[:0] = [str(STUDIO_ROOT / "backend"), str(STUDIO_ROOT)]
+    try:
+        from utils.hardware.npu import detect_amd_npu
+
+        info = detect_amd_npu()
+    except Exception as exc:
+        print(f"[ERROR] Studio hardware probe failed: {exc}")
+        return 1
+    print(f"[STUDIO] {info}")
+    if info.get("vendor") != "qualcomm" or not info.get("present"):
+        print(f"[WINDOWS] {hook._windows_qualcomm_probe()}")
+        print("[ACTION] Compare with Get-PnpDevice -PresentOnly -Class ComputeAccelerator")
+        return 1
+    if not info.get("supported"):
+        print("[DISABLED] Check UNSLOTH_STUDIO_ENABLE_NPU, then restart Studio.")
+        return 1
+    binary = hook._find_geniex_binary()
+    if binary is None:
+        print("[MISSING] Install Qualcomm.GenieX.CLI or set UNSLOTH_GENIEX_BIN.")
+        return 1
+    label = hook._cached_geniex_version(binary)
+    print(f"[RUNTIME] {binary} ({label})")
+    if label == "GenieX":
+        print("[ERROR] GenieX version check failed. Run geniex --version --skip-update.")
+        return 1
+    return 0
 
 
 def apply_patches() -> int:
     _sync_bridge_runtime_files()
-    for required in ("runtime_hook.py", "geniex_host.py", "models.json"):
+    for required in RUNTIME_FILES:
         if not (BRIDGE_HOME / required).is_file():
             raise FileNotFoundError(f"Missing required runtime file: {BRIDGE_HOME / required}")
     if not SITE_PACKAGES.is_dir():
@@ -228,11 +283,14 @@ def revert_legacy() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--apply", action="store_true", help="Install update-proof Qualcomm Hexagon NPU .pth hook")
+    group.add_argument("--apply", action="store_true", help="Install Qualcomm Hexagon NPU .pth hook")
     group.add_argument("--revert", action="store_true", help="Remove .pth hook (and revert legacy inline patches if present)")
     group.add_argument("--revert-legacy", action="store_true", help="Revert legacy inline patches from .qualcomm_npu.bak backups")
     group.add_argument("--status", action="store_true", help="Check .pth hook, runtime files, and Studio source cleanliness")
+    group.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.probe:
+        return probe_studio()
     if args.status:
         return status()
     if args.apply:

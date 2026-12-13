@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Update-proof runtime hook injecting Qualcomm Hexagon NPU support into Unsloth Studio.
+"""Runtime hook injecting Qualcomm Hexagon NPU support into Unsloth Studio.
 
 Loaded at Python startup via `unsloth_qualcomm_npu_bridge.pth` in `Lib\\site-packages`.
 Instead of modifying Studio source files on disk (which updates overwrite), this hook
@@ -15,8 +15,6 @@ Auto-disables if:
 
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
 import functools
 import json
 import os
@@ -54,55 +52,10 @@ def _npu_enabled() -> bool:
     return os.environ.get("UNSLOTH_STUDIO_ENABLE_NPU", "").strip().lower() not in _POWER_MODE_ENABLED_FALSE
 
 
-def _reg_value(key: Any, name: str) -> Optional[str]:
-    import winreg
-
-    try:
-        value, _kind = winreg.QueryValueEx(key, name)
-    except OSError:
-        return None
-    return str(value) if value is not None else None
-
-
 def _windows_qualcomm_probe() -> dict[str, Any]:
-    """Detect Qualcomm Hexagon NPU via Windows PNP registry (`ACPI\\QCOM0D0A`)."""
-    if sys.platform != "win32":
-        return {"present": False}
-    import winreg
+    from qualcomm_npu import probe
 
-    base = r"SYSTEM\CurrentControlSet\Enum\ACPI\QCOM0D0A"
-    try:
-        qcom = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
-    except OSError:
-        return {"present": False}
-    driver_version = None
-    name = None
-    with qcom:
-        try:
-            instance = winreg.EnumKey(qcom, 0)
-            with winreg.OpenKey(qcom, instance) as device:
-                name = _reg_value(device, "FriendlyName") or _reg_value(device, "DeviceDesc")
-                driver_key = _reg_value(device, "Driver")
-            if driver_key:
-                with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    rf"SYSTEM\CurrentControlSet\Control\Class\{driver_key}",
-                ) as driver:
-                    driver_version = _reg_value(driver, "DriverVersion")
-        except OSError:
-            return {"present": False}
-    if name and ";" in name:
-        name = name.rsplit(";", 1)[1]
-    return {
-        "present": True,
-        "vendor": "qualcomm",
-        "family": "Hexagon",
-        "name": name or "Qualcomm Hexagon NPU",
-        "driver": "installed" if driver_version else None,
-        "driver_version": driver_version,
-        "firmware_version": None,
-        "device_node": None,
-    }
+    return probe()
 
 
 def _find_geniex_binary() -> Optional[Path]:
@@ -254,60 +207,10 @@ def _upstream_already_supports_qualcomm(module: Any) -> bool:
     return False
 
 
-def _resolve_qualcomm_npu_luid() -> Optional[int]:
-    """Read `DEVPKEY_GPU_LUID` for the Qualcomm NPU adapter via `cfgmgr32.dll` (<1 ms)."""
-    import winreg
+def _resolve_qualcomm_npu_luid(instance: Optional[str] = None) -> Optional[int]:
+    from qualcomm_npu import adapter_luid
 
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Enum\ACPI\QCOM0D0A",
-        ) as qcom_key:
-            qinst = f"ACPI\\QCOM0D0A\\{winreg.EnumKey(qcom_key, 0)}"
-
-        class _Guid(ctypes.Structure):
-            _fields_ = [
-                ("Data1", wintypes.DWORD),
-                ("Data2", wintypes.WORD),
-                ("Data3", wintypes.WORD),
-                ("Data4", ctypes.c_ubyte * 8),
-            ]
-
-        class _DevPropKey(ctypes.Structure):
-            _fields_ = [("fmtid", _Guid), ("pid", wintypes.ULONG)]
-
-        pkey = _DevPropKey(
-            _Guid(
-                0x60B193CB,
-                0x5276,
-                0x4D0F,
-                (ctypes.c_ubyte * 8)(0x96, 0xFC, 0xF1, 0x73, 0xAB, 0xAD, 0x3E, 0xC6),
-            ),
-            2,
-        )
-        cfg = ctypes.WinDLL("cfgmgr32")
-        devinst = wintypes.DWORD()
-        if cfg.CM_Locate_DevNodeW(ctypes.byref(devinst), ctypes.c_wchar_p(qinst), 0) != 0:
-            return None
-        ptype = wintypes.ULONG()
-        qluid = ctypes.c_uint64()
-        qsize = wintypes.ULONG(ctypes.sizeof(qluid))
-        if (
-            cfg.CM_Get_DevNode_PropertyW(
-                devinst,
-                ctypes.byref(pkey),
-                ctypes.byref(ptype),
-                ctypes.byref(qluid),
-                ctypes.byref(qsize),
-                0,
-            )
-            == 0
-            and qluid.value > 0
-        ):
-            return int(qluid.value)
-    except Exception:
-        return None
-    return None
+    return adapter_luid(instance or _windows_qualcomm_probe().get("device_node"))
 
 
 def _patch_npu_module(mod: Any) -> None:
@@ -401,6 +304,8 @@ def _patch_npu_backend_module(mod: Any) -> None:
             if not isinstance(name, str):
                 return False
             text = name.strip()
+            if text.lower().startswith(("tablinum/moon-beam-", "moon-beam-")) and ":" not in text:
+                return "/" not in text.lower().removeprefix("tablinum/")
             if text.lower().startswith(_REPO_OWNER):
                 rest = text[len(_REPO_OWNER) :]
                 return bool(rest) and "/" not in rest and ":" not in rest
@@ -540,7 +445,7 @@ def _patch_hardware_module(mod: Any) -> None:
                     if cached is not None and now - cached[0] < max(load_ttl, 4 * cached[1]):
                         return cached[2]
                     if mod._npu_luid is None and now - mod._npu_luid_at >= luid_ttl:
-                        mod._npu_luid = _resolve_qualcomm_npu_luid()
+                        mod._npu_luid = _resolve_qualcomm_npu_luid(mod._npu_hardware.get("device_node"))
                         mod._npu_luid_at = now
                     load: Optional[float] = None
                     if mod._npu_luid is not None:
@@ -551,15 +456,15 @@ def _patch_hardware_module(mod: Any) -> None:
                             if samples:
                                 by_eng: dict[str, float] = {}
                                 for inst, val in samples:
-                                    if luid_fn(inst) == mod._npu_luid and val >= 0:
+                                    if luid_fn(inst) == mod._npu_luid and 0 <= val < float("inf"):
                                         m = re.search(r"_eng_(\d+)", inst)
                                         if m:
                                             by_eng[m.group(1)] = by_eng.get(m.group(1), 0.0) + float(val)
-                                load = round(min(max(by_eng.values()), 100.0), 1) if by_eng else 0.0
-                            else:
-                                load = 0.0
+                                load = round(min(max(by_eng.values()), 100.0), 1) if by_eng else None
                         else:
                             load = mod._npu_engine_load(mod._npu_luid)
+                    if load is None and now - mod._npu_luid_at >= luid_ttl:
+                        mod._npu_luid = None
                     done = time.monotonic()
                     mod._npu_load_cache = (done, done - now, load)
                     return load
@@ -686,7 +591,7 @@ def is_installed() -> bool:
 
 
 def install() -> bool:
-    """Register the update-proof import hook (idempotent) and patch already-loaded targets."""
+    """Register the import hook (idempotent) and patch already-loaded targets."""
     global _INSTALLED
     if sys.platform != "win32":
         return False
