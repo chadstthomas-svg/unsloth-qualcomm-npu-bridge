@@ -439,6 +439,7 @@ class Serving:
         self.device: Optional[str] = None
         self.transport: Optional[str] = None
         self.ngl: Optional[int] = None
+        self.last_stop: Optional[float] = None
 
     def supersede(self) -> int:
         """Drop the desired model and return the new generation; call with self.lock held."""
@@ -462,7 +463,25 @@ class Serving:
         for process in doomed:
             if process is not None:
                 _kill_process_tree(process)
+                with self.lock:
+                    self.last_stop = time.monotonic()
         return True
+
+    def load_profile(self, cache: Path, size_gb: float, generation: int) -> dict[str, Any]:
+        """Allow Windows to reclaim the previous HTP buffers before choosing placement."""
+        with self.lock:
+            stopped = self.last_stop
+        profile = detect_system_profile(cache)
+        if stopped is None or size_gb <= 0:
+            return profile
+        target = min(size_gb + 1.5, profile["total_ram_gb"] * 0.65)
+        while profile["avail_ram_gb"] < target and time.monotonic() - stopped < 5:
+            with self.lock:
+                if self.generation != generation:
+                    break
+            time.sleep(0.25)
+            profile = detect_system_profile(cache)
+        return profile
 
     def track_starting(self, process: subprocess.Popen, generation: int) -> bool:
         with self.lock:
@@ -943,7 +962,12 @@ def make_handler(
             if step_down_ctx:
                 eff_req_ctx = step_down_ctx_size(eff_req_ctx, prev_ctx)
 
-            profile = detect_system_profile(geniex._geniex_data_dir())
+            profile = serving.load_profile(
+                geniex._geniex_data_dir(), float(row.get("size") or 0.0), generation
+            )
+            with serving.lock:
+                if serving.generation != generation:
+                    return None, superseded
             plan = plan_model_execution(row, profile, requested_ctx=eff_req_ctx)
             plan_ctx = int(plan["ctx"])
             # Explicit user env vars always take precedence over default plan tuning overrides
@@ -1141,7 +1165,14 @@ def make_handler(
                     f"transport={transport} device={device} ngl={ngl} mtp={attempt.get('use_mtp')} "
                     f"on port {port} (ctx={attempt_ctx})"
                 )
-                return {"status": "success", "model_name": row["id"], "tier": plan["tier"], "device": device, "ngl": ngl, "transport": transport}, ""
+                result = {
+                    "status": "success", "model_name": row["id"], "tier": plan["tier"],
+                    "device": device, "ngl": ngl, "transport": transport,
+                }
+                if direct:
+                    result["ubatch_size"] = int(cmd[cmd.index("--ubatch-size") + 1])
+                    result["kv"] = cmd[cmd.index("--cache-type-k") + 1] if "--cache-type-k" in cmd else "inherit"
+                return result, ""
 
             return None, last_error
 

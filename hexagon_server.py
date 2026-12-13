@@ -9,6 +9,16 @@ import re
 from pathlib import Path
 
 
+# Each context tier maps to (minimum free GiB, physical prompt batch) for FP16 KV.
+# Keep 2B at 512 for longer prompts after retrieval misses with 1024.
+_FP16_PROFILES = {
+    "unsloth/qwen3-0.6b-gguf:q4_0": {4096: (1.25, 512)},
+    "unsloth/qwen3.5-2b-gguf:q4_0": {4096: (2.5, 1024), 8192: (2.75, 512)},
+    "unsloth/qwen3.5-4b-gguf:q4_0": {4096: (4.0, 1024), 8192: (4.25, 1024)},
+    "google/gemma-4-e2b-it-qat-q4_0-gguf:q4_0": {4096: (4.5, 512), 8192: (4.75, 512)},
+}
+
+
 def cached_gguf(cache: Path, checkpoint: str) -> Path:
     repo, _, precision = checkpoint.partition(":")
     parts = repo.replace("\\", "/").split("/")
@@ -41,13 +51,19 @@ def cached_gguf(cache: Path, checkpoint: str) -> Path:
     return path
 
 
-def cache_flags(checkpoint: str, ctx: int, available_gb: float) -> list[str]:
+def profile_batch(checkpoint: str, ctx: int, available_gb: float, ngl: int) -> int | None:
+    if ngl != -1 or not 0 < ctx <= 8192:
+        return None
+    tier = 4096 if ctx <= 4096 else 8192
+    profile = _FP16_PROFILES.get(checkpoint.lower(), {}).get(tier)
+    return profile[1] if profile and available_gb >= profile[0] else None
+
+
+def cache_flags(checkpoint: str, ctx: int, available_gb: float, ngl: int = -1) -> list[str]:
     """Keep generic llama.cpp settings unless this opt-in server has a measured profile."""
     mode = os.environ.get("UNSLOTH_HEXAGON_KV", "auto").strip().lower() or "auto"
     if mode == "auto":
-        # On v73, the 4K F16 cache takes 448 MiB instead of 238 MiB for Q8_0.
-        if (checkpoint.lower() != "unsloth/qwen3-0.6b-gguf:q4_0"
-                or ctx > 4096 or available_gb < 1.25):
+        if profile_batch(checkpoint, ctx, available_gb, ngl) is None:
             return []
         mode = "f16"
     if mode == "inherit":
@@ -64,13 +80,14 @@ def command(server: str, model: Path, checkpoint: str, port: int, ctx: int, ngl:
         raise ValueError("UNSLOTH_HEXAGON_SERVER must point to a local llama-server executable")
     if ngl == 0:
         raise ValueError("No NPU layers fit. Free memory or choose a smaller model.")
+    batch = profile_batch(checkpoint, ctx, available_gb, ngl) or 512
     return [
         str(binary), "--host", "127.0.0.1", "--port", str(port), "--no-webui", "--verbosity", "4",
         "--model", str(model), "--alias", checkpoint, "--device", "HTP0",
         "--gpu-layers", "all" if ngl < 0 else str(ngl), "--fit", "off",
         "--ctx-size", str(ctx), "--parallel", "1", "--threads", "2",
-        "--flash-attn", "on", "--ubatch-size", "512", "--no-mmproj",
-        *cache_flags(checkpoint, ctx, available_gb),
+        "--flash-attn", "on", "--ubatch-size", str(batch), "--no-mmproj",
+        *cache_flags(checkpoint, ctx, available_gb, ngl),
     ]
 
 

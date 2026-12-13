@@ -53,6 +53,48 @@ class HexagonTests(unittest.TestCase):
         with patch.dict(os.environ, UNSLOTH_HEXAGON_KV="inherit"):
             self.assertEqual(direct.cache_flags(model, 4096, 2.0), [])
 
+    def test_new_models_need_full_placement_and_free_memory(self):
+        for model, minimum, batch in (
+            ("unsloth/Qwen3.5-2B-GGUF:Q4_0", 2.5, 1024),
+            ("unsloth/Qwen3.5-4B-GGUF:Q4_0", 4.0, 1024),
+            ("google/gemma-4-E2B-it-qat-q4_0-gguf:Q4_0", 4.5, 512),
+        ):
+            with self.subTest(model=model), patch.dict(os.environ, UNSLOTH_HEXAGON_KV="auto"):
+                self.assertIn("f16", direct.cache_flags(model, 4096, minimum))
+                self.assertEqual(direct.cache_flags(model, 4096, minimum - 0.01), [])
+                self.assertEqual(direct.cache_flags(model, 4096, minimum, 2), [])
+                self.assertEqual(direct.cache_flags(model, 8192, minimum), [])
+                self.assertIn("f16", direct.cache_flags(model, 8192, minimum + 0.25))
+                self.assertEqual(direct.cache_flags(model, 8193, 12), [])
+                long_batch = 1024 if "Qwen3.5-4B" in model else 512
+                self.assertEqual(direct.profile_batch(model, 8192, 8, -1), long_batch)
+                self.assertEqual(direct.cache_flags(model.replace("Q4_0", "Q4_K_M"), 4096, 8), [])
+                for free, expected in ((minimum, batch), (minimum - 0.01, 512)):
+                    cmd = direct.command(sys.executable, Path("local.gguf"), model, 8080, 4096, -1, free)
+                    self.assertEqual(cmd[cmd.index("--ubatch-size") + 1], str(expected))
+            with patch.dict(os.environ, UNSLOTH_HEXAGON_KV="q8_0"):
+                self.assertIn("q8_0", direct.cache_flags(model, 4096, 8))
+
+    def test_model_switch_resamples_available_memory_only_after_unload(self):
+        serving = host.Serving()
+        low = {"total_ram_gb": 16, "avail_ram_gb": 1.5}
+        ready = {"total_ram_gb": 16, "avail_ram_gb": 5}
+        with patch.object(host, "detect_system_profile", side_effect=[low, low, ready]), \
+                patch.object(host.time, "sleep") as sleep:
+            self.assertEqual(serving.load_profile(Path("."), 2.58, 0), low)
+            sleep.assert_not_called()
+            serving.last_stop = host.time.monotonic()
+            self.assertEqual(serving.load_profile(Path("."), 2.58, 0), ready)
+            sleep.assert_called_once()
+        with patch.object(host, "detect_system_profile", return_value=low), \
+                patch.object(host.time, "sleep") as sleep:
+            serving.last_stop = host.time.monotonic() - 6
+            self.assertEqual(serving.load_profile(Path("."), 2.58, 0), low)
+            serving.last_stop = host.time.monotonic()
+            serving.supersede()
+            self.assertEqual(serving.load_profile(Path("."), 2.58, 0), low)
+            sleep.assert_not_called()
+
     @patch.dict(sys.modules, winreg=Registry)
     @patch.object(sys, "platform", "win32")
     def test_present_device_wins_even_if_driver_version_is_unreadable(self):

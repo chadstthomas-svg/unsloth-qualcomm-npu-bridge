@@ -5,7 +5,13 @@ param(
     [string]$Server = "$env:LOCALAPPDATA\Unsloth\Hexagon\93cf736\build\bin\llama-server.exe",
     [string]$Cache,
     [ValidateSet("Studio", "Check", "Test", "Benchmark")]
-    [string]$Mode = "Studio"
+    [string]$Mode = "Studio",
+    [string]$Checkpoint = "unsloth/Qwen3-0.6B-GGUF:Q4_0",
+    [ValidateRange(1, 1000)][int]$Runs = 5,
+    [ValidateRange(1024, 65536)][int]$ContextSize = 4096,
+    [switch]$Inventory,
+    [switch]$KVSweep,
+    [switch]$DirectOnly
 )
 $ErrorActionPreference = "Stop"
 $studioHome = $env:UNSLOTH_STUDIO_HOME
@@ -29,7 +35,14 @@ try {
     switch ($Mode) {
         "Check" { return }
         "Test" { & $python "$PSScriptRoot\test_bridge.py" }
-        "Benchmark" { & $python "$PSScriptRoot\benchmark_hexagon.py" --server $env:UNSLOTH_HEXAGON_SERVER }
+        "Benchmark" {
+            $options = @("--server", $env:UNSLOTH_HEXAGON_SERVER, "--checkpoint", $Checkpoint,
+                         "--runs", $Runs, "--ctx", $ContextSize)
+            if ($KVSweep) { $options += "--kv-sweep" }
+            if ($Inventory) { $options += "--inventory" }
+            if ($DirectOnly) { $options += "--direct-only" }
+            & $python "$PSScriptRoot\benchmark_hexagon.py" @options
+        }
         "Studio" { & "$scripts\unsloth.exe" studio --host 127.0.0.1 }
     }
     if ($LASTEXITCODE) { throw "$Mode exited with code $LASTEXITCODE" }

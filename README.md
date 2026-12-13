@@ -245,7 +245,7 @@ The opt-in server binds to loopback, uses a private child API key, selects HTP0,
 
 #### Snapdragon X measurements
 
-On an X1-26-100 with 16 GB RAM, driver 30.0.224.10000 and Hexagon v73, Qwen3-0.6B Q4_0 offloaded all 29 layers. With 622 input tokens and a 32-token cap, two direct-server trials measured 23.4 tokens/s with Q8_0 KV and 48.9 tokens/s with FP16 KV. The 4096-token cache grew from 238 to 448 MiB. The direct route uses FP16 automatically for this checkpoint at up to 4096 context when at least 1.25 GiB is available. Other workloads inherit the normal cache settings. Set `UNSLOTH_HEXAGON_KV` to `inherit`, `q8_0`, or `f16` to override the automatic choice for this server.
+On an X1-26-100 with 16 GB RAM, driver 30.0.224.10000 and Hexagon v73, Qwen3-0.6B Q4_0 offloaded all 29 layers. With 622 input tokens and a 32-token cap, two direct-server trials measured 23.4 tokens/s with Q8_0 KV and 48.9 tokens/s with FP16 KV. The 4096-token cache grew from 238 to 448 MiB. The direct route uses FP16 automatically for this checkpoint at up to 4096 context when at least 1.25 GiB is available. The table below covers additional profiles. Unlisted models inherit the normal cache settings. Set `UNSLOTH_HEXAGON_KV` to `inherit`, `q8_0`, or `f16` to override the automatic choice for this server.
 
 [benchmark_hexagon.py](benchmark_hexagon.py) compares the two transports through the same bridge. After one warm-up, five streaming requests per transport used a 4096 context, burst mode, temperature zero and a 64-token cap. Median wall times on this machine were as follows.
 
@@ -254,7 +254,58 @@ On an X1-26-100 with 16 GB RAM, driver 30.0.224.10000 and Hexagon v73, Qwen3-0.6
 | GenieX v0.12.0 | 301 ms | 1,589 ms |
 | Pinned llama-server with FP16 KV | 336 ms | 1,625 ms |
 
-The cache change improved the pinned server. GenieX remained faster in this chat test. These timings describe one model and machine. Model size, prompt length and free RAM affect the comparison.
+#### Qwen3.5 and Gemma 4 text chat
+
+For a fast local chat, start with [Qwen3.5 2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF). The same launcher accepts [Qwen3.5 4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) or [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf). Choose the Q4_0 checkpoint and set the Studio context to 4096 to reproduce the settings below.
+
+```powershell
+$model = "unsloth/Qwen3.5-2B-GGUF:Q4_0"
+geniex pull $model --skip-update
+.\run_hexagon.ps1 -Mode Benchmark -Checkpoint $model -Runs 3
+.\run_hexagon.ps1 -Mode Benchmark -Checkpoint $model -Runs 3 -DirectOnly -KVSweep
+```
+
+GenieX may download an image projector alongside the text weights. The pinned server skips the projector. Use the same GenieX data directory for downloading and benchmarking. The other checkpoint names are `unsloth/Qwen3.5-4B-GGUF:Q4_0` and `google/gemma-4-E2B-it-qat-q4_0-gguf:Q4_0`.
+
+The following direct measurements isolate the KV change at a fixed 512-token physical batch. Values are median decode tokens/s over three warm requests at 4096 context, temperature zero, 618–621 input tokens and a 32-token cap. All six configurations returned 31 for 12 + 19. Layer counts are from llama.cpp. Host buffers and CPU work still exist even with full placement.
+
+| Q4_0 checkpoint | Layers offloaded | Q8_0 KV | FP16 KV | Free GiB for auto at 4K | Tuned batch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 2B | 25/25 | 28.14 | 30.21 | 2.5 | 1024 |
+| Qwen3.5 4B | 33/33 | 13.18 | 14.09 | 4.0 | 1024 |
+| Gemma 4 E2B QAT | 36/36 | 20.65 | 25.11 | 4.5 | 512 |
+
+The pinned server applies these profiles only to the exact checkpoints above with full placement and sufficient free RAM. With FP16 KV, increasing the physical batch from 512 to 1024 raised prompt processing from 1020 to 1145 tokens/s on 2B and from 457 to 496 on 4B. Conversation checkpoints remain enabled. The launcher leaves machine-wide settings unchanged.
+
+Warm chat via the bridge gave the following medians for three streaming requests per configuration with a 64-token cap. These times include prompt processing and streaming. They exclude model loading. GenieX remains the default. The two Qwen3.5 pinned configurations use a batch of 512 for the original Q8_0 baseline and 1024 for the tuned FP16 run.
+
+| Model | GenieX | Pinned baseline | Pinned tuned | Tuned first visible text |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.5 2B | 2.62 s | 2.93 s | 2.67 s | 589 ms |
+| Qwen3.5 4B | 5.64 s | 6.24 s | 5.74 s | 1305 ms |
+| Gemma 4 E2B QAT | 2.80 s | — | 2.82 s | 311 ms |
+
+#### Longer text prompts
+
+For a longer input, `-Inventory` asks the model to retrieve a project code from 430 entries. The benchmark reports hits and timings and exits with an error if any reply, including warm-up, misses the code. This checks one retrieval task and does not measure general model quality.
+
+```powershell
+.\run_hexagon.ps1 -Mode Benchmark -Checkpoint $model -ContextSize 8192 -Inventory -DirectOnly -KVSweep -Runs 2
+```
+
+These direct-server measurements use the same inventory. Values are medians of three warm requests with a 64-token cap for 2B and two with a 32-token cap for 4B and Gemma. Compare the cache settings within each row. The launcher uses a 64-token cap for the end-to-end chat test.
+
+| Model | Input tokens | Q8_0 decode, tokens/s | FP16 decode, tokens/s | Free GiB for auto at 8K |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.5 2B | 5556 | 18.86 | 28.49 | 2.75 |
+| Qwen3.5 4B | 5556 | 8.20 | 12.98 | 4.25 |
+| Gemma 4 E2B QAT | 5552 | 15.05 | 24.33 | 4.75 |
+
+At 8K, the physical batch is 1024 on Qwen3.5 4B and 512 on 2B and Gemma. Qwen3.5 2B sometimes missed the code at a batch of 1024. Reducing it to 512 gave eight hits in eight direct trials across the two cache settings. A separate bridge run also retrieved the code in all eight replies, including warm-ups. Median end-to-end time for the three timed replies per setting fell from 8.81 s with Q8_0 to 6.99 s with FP16. This is a small sample.
+
+The memory thresholds control automatic tuning after the bridge chooses a context. Its placement planner can limit context further when free memory is low. For contexts above 8192 tokens, partial placement or other quantizations, the default is to inherit cache settings and use a 512-token batch. After unloading a model, the bridge allows up to five seconds for Windows to release buffers if memory is tight.
+
+`-Mode Benchmark` compares GenieX with the automatic profile. `-DirectOnly` skips GenieX serving. `-KVSweep` explicitly tests Q8_0 and FP16 instead of automatic KV selection. Check that the reported batch and layer placement match before comparing runs. `-ContextSize` sets the benchmark context. The benchmark rejects incomplete streams and changed placement or context, and only reports a decode rate when the server supplies native timing data.
 
 ---
 
