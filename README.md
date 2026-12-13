@@ -98,7 +98,7 @@ Idle baseline before test: `8.17 W` (`1.58 W` CPU). All runs use `4096` context,
 
 ### GenieX `v0.12.0` (`QAIRT 2.51`) + `GGML_HEXAGON_DMA64` / `OPFUSION` Tuning
 
-Upgrading to **Qualcomm GenieX CLI `v0.12.0`** (`QAIRT 2.51`) plus automatically enabling **`GGML_HEXAGON_DMA64=1`** and **`GGML_HEXAGON_OPFUSION=1`** on `in_ram_npu` models yields immediate MoE prefill & warm-load gains with zero decode regression:
+The table compares older GenieX configurations. The settings describe requested flags. On Snapdragon X v73, the pinned backend reports DMA64 disabled even with `GGML_HEXAGON_DMA64=1`. The version comparison does not isolate which change affected throughput.
 
 ![GenieX v0.12.0 QAIRT 2.51 and HTP DMA64 OpFusion Speedup](assets/npu-v012-speculative-speedup.png)
 
@@ -146,12 +146,12 @@ Systematic 6-phase audit across all 29 `ggml-hexagon.dll` environment knobs, mul
 
 ## Highlights
 
-- **Update-Proof Zero-Modification `.pth` Runtime Shim:** Installs a single tiny `unsloth_qualcomm_npu_bridge.pth` hook in `Lib\site-packages\` pointing to `~/.unsloth/qualcomm-npu-bridge/runtime_hook.py` (`sys.meta_path` import interceptor). All Unsloth Studio source files stay **100% stock on disk**, so in-place Studio updates (`uv pip install --upgrade unsloth`) **never overwrite or break the shim**. If upstream PR [`unslothai/unsloth#19316`](https://github.com/unslothai/unsloth/pull/19316) is merged in a future release, the hook automatically steps aside as a no-op.
+- **Studio integration.** A single `.pth` file activates the bridge when Studio Python starts. The six Studio source files should stay stock. Recheck status after updates, especially if Studio rebuilt its Python environment.
 - **No Windows `TESTSIGNING` Mode Required:** Uses **Qualcomm GenieX CLI (`Qualcomm.GenieX.CLI`)** which bundles Microsoft/Qualcomm Authenticode-signed Hexagon HTP runtime catalogs (`libggml-htp.cat`, `libqnnhtpv73.cat`, `QnnHtp.dll`), keeping Secure Boot, BitLocker, and `TESTSIGNING` untouched. *(Note: `v0.11.0`'s CLI host `geniex.exe` / `geniex.dll` itself is not yet Authenticode-signed; if Windows Smart App Control moves from Evaluation to Enforced mode and returns `0xC0E90002`, the shim surfaces that exact block message.)*
 - **Universal `8–128 GB` Auto-Scaling & Hybrid NPU + Read-Only NVMe SSD `mmap` Offload (`0 TBW`):** Automatically selects `in_ram_npu` vs `hybrid_npu_ssd` (`GGML_HEXAGON_RT_REPACK=0`, `LLAMA_ARG_REPACK=0`) so 16 GB Snapdragon laptops can stream inactive `24B–35B` MoE experts from NVMe via read-only OS page-cache `mmap` while pinning shared layers and Multi-Token Prediction (`MTP`, `--spec-type draft-mtp`) draft heads in RAM/Hexagon `HTP0`.
 - **Live-RAM Context Clamping & Self-Healing Auto-Respawn:** Dynamically clamps `--nctx` (`4096 / 8192 / 16384+`) against live `avail_ram_gb` headroom (stopping any prior child before probing), caches `/v1/models` & Studio export scans (`5s`/`15s` TTL), dynamically queries `geniex.exe --version`, and automatically respawns `geniex.exe` at stepped-down context if a child exits mid-session.
 - **Native Unsloth `Q4_0` GGUF & 26-Model Curated Catalog (`models.json`):** Runs `Moon-Beam-8B-A1B`, `Ornith-1.5-9B / 35B-A3B`, `Gemma-4 (E2B / E4B / 12B / 26B-A4B)`, `Qwen3 / 3.5 / 3.6`, `LFM2.5-24B-A2B`, `Granite-4.2`, `Phi-4-mini`, and `Llama-3.2` with `--hf-mtp-file` draft-head staging, tool calling, and reasoning controls.
-- **Live NPU Utilization Monitoring:** Wires Windows `DEVPKEY_GPU_LUID` (`cfgmgr32.dll`) + `pdh.dll` GPU Engine counters into Unsloth Studio's `npu_load_percent()` monitor in `<1 ms` with zero PowerShell subprocess overhead.
+- **Windows monitoring.** The bridge uses the detected device instance to read the adapter LUID and sample GPU Engine counters in process. An unavailable reading stays unknown. A measured idle engine can report zero.
 - **Cleanly Reversible:** Remove anytime via `--revert` or by deleting `unsloth_qualcomm_npu_bridge.pth`.
 
 ---
@@ -162,7 +162,7 @@ Systematic 6-phase audit across all 29 `ggml-hexagon.dll` environment knobs, mul
 
 ```mermaid
 flowchart LR
-    PTH["unsloth_qualcomm_npu_bridge.pth<br/>(Survives Studio Updates)"]
+    PTH["unsloth_qualcomm_npu_bridge.pth<br/>(Recheck after upgrades)"]
     Hook["runtime_hook.py<br/>(sys.meta_path Hook, 0 Disk Edits)"]
     UI["Unsloth Studio UI<br/>(Hub Filter, Chat Picker, OpenAI API)"]
     Backend["Unsloth Studio Stock Backend<br/>npu.py / npu_backend.py / hardware.py"]
@@ -200,7 +200,7 @@ Or manually:
 # 1. Install Qualcomm GenieX CLI (Microsoft-signed Hexagon HTP runtime)
 winget install --id Qualcomm.GenieX.CLI --exact --accept-package-agreements --accept-source-agreements
 
-# 2. Install the update-proof .pth runtime shim & sync files to %USERPROFILE%\.unsloth\qualcomm-npu-bridge
+# 2. Install the .pth runtime shim & sync files to %USERPROFILE%\.unsloth\qualcomm-npu-bridge
 & "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe" .\apply_patch.py --apply
 
 # 3. (Optional) Run the end-to-end verification test suite
@@ -208,6 +208,53 @@ winget install --id Qualcomm.GenieX.CLI --exact --accept-package-agreements --ac
 ```
 
 Restart **Unsloth Studio** (quit completely from the system tray and reopen).
+
+---
+
+### When Studio does not show the NPU
+
+Run the check from this checkout. It starts a fresh Studio interpreter, verifies the startup hook and hardware detector, and queries GenieX without loading any weights.
+
+```powershell
+python .\apply_patch.py --status
+Get-PnpDevice -PresentOnly -Class ComputeAccelerator
+```
+
+- **Stock / unmodified** is the expected state of each Studio source file. The integration runs in memory.
+- **Inactive** means the startup hook did not load. Verify the printed Python path, the selected bridge directory, and `UNSLOTH_QUALCOMM_NPU_DISABLE`. A rebuilt virtual environment may need `--apply` again.
+- **Present false** means detection failed before inference started. Compare the Windows list with the Studio result. If Windows lists the NPU but Studio does not, include those two outputs, the Studio version and the device name in a bug report. Redact usernames and device instance suffixes.
+- **Supported false** can indicate `UNSLOTH_STUDIO_ENABLE_NPU=0`. If the runtime check fails, verify `geniex --version --skip-update` and `UNSLOTH_GENIEX_BIN`.
+
+### Optional pinned ARM64 server
+
+The default route uses GenieX. For experiments with local GGUFs, [build_hexagon.ps1](build_hexagon.ps1) builds `llama-server` and `llama-bench` from [Qualcomm llama.cpp revision 93cf736](https://github.com/qualcomm/llama.cpp/commit/93cf736a8d1d46aa922e27eb64aa712bcd5ebc30). The script imports the matched `ggml-hexagon.dll` and copies the unmodified HTP libraries and catalog from your own GenieX v0.12.0 installation. It checks their SHA-256 hashes and the catalog signature. No vendor binaries are in this repository. An unrecognized runtime fails the build.
+
+Use ARM64 Windows, Git, Visual Studio C++ ARM64 tools with CMake and Ninja, and ARM64 LLVM with `clang-cl` and `llvm-dlltool`. Pass `-LlvmBin` or `-GenieX` for nonstandard locations. Choose a new `-Output` for a second build. The script only replaces the Hexagon CMake configuration in its own fresh source checkout. It does not compile or modify DSP firmware.
+
+```powershell
+.\build_hexagon.ps1
+.\run_hexagon.ps1 -Mode Check
+geniex pull unsloth/Qwen3-0.6B-GGUF:Q4_0 --skip-update
+.\run_hexagon.ps1 -Mode Benchmark
+.\run_hexagon.ps1
+```
+
+Run the launcher after installing the startup hook. It selects this checkout for one Studio session and restores the shell environment on exit. Use `-Cache` for an alternate GenieX data directory, `-Server` for a custom absolute executable path, or `-Mode Test` for the Studio integration test. Quit any existing Studio instance before launching. To return to GenieX, start Studio normally.
+
+The opt-in server binds to loopback, uses a private child API key, selects HTP0, and requires a positive HTP0 model buffer in its startup log. Only cached single-file text GGUFs are supported. GenieX still manages the catalog and downloads and serves QAIRT models. Explicit speculative decoding needs the default route. Automatic draft heads are skipped in the pinned path. A zero-layer or unverified load fails. The bridge exposes the selected transport, requested layer placement and device in its authenticated health response.
+
+#### Snapdragon X measurements
+
+On an X1-26-100 with 16 GB RAM, driver 30.0.224.10000 and Hexagon v73, Qwen3-0.6B Q4_0 offloaded all 29 layers. With 622 input tokens and a 32-token cap, two direct-server trials measured 23.4 tokens/s with Q8_0 KV and 48.9 tokens/s with FP16 KV. The 4096-token cache grew from 238 to 448 MiB. The direct route uses FP16 automatically for this checkpoint at up to 4096 context when at least 1.25 GiB is available. Other workloads inherit the normal cache settings. Set `UNSLOTH_HEXAGON_KV` to `inherit`, `q8_0`, or `f16` to override the automatic choice for this server.
+
+[benchmark_hexagon.py](benchmark_hexagon.py) compares the two transports through the same bridge. After one warm-up, five streaming requests per transport used a 4096 context, burst mode, temperature zero and a 64-token cap. Median wall times on this machine were as follows.
+
+| Runtime | First visible text | Complete response |
+| --- | ---: | ---: |
+| GenieX v0.12.0 | 301 ms | 1,589 ms |
+| Pinned llama-server with FP16 KV | 336 ms | 1,625 ms |
+
+The cache change improved the pinned server. GenieX remained faster in this chat test. These timings describe one model and machine. Model size, prompt length and free RAM affect the comparison.
 
 ---
 

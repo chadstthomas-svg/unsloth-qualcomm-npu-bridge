@@ -23,7 +23,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import time
 from typing import Any, Optional
 
@@ -90,8 +89,8 @@ def find_llama_quantize() -> Optional[Path]:
 
 
 def detect_quant_from_filename(path: Path) -> Optional[str]:
-    m = _QUANT_TAG_RE.search(path.stem)
-    return m.group(1).upper() if m else None
+    tags = _QUANT_TAG_RE.findall(path.stem)
+    return tags[-1].upper() if tags else None
 
 
 def detect_quant_from_gguf(path: Path) -> Optional[str]:
